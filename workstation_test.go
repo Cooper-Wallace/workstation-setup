@@ -783,7 +783,7 @@ func TestCmdApplyStages(t *testing.T) {
 	}
 
 	// Apply stage 0 with desktop bootstrap on Linux full
-	desktopDir := filepath.Join(tmpDir, "Projects", "riced-kubuntu-os")
+	desktopDir := filepath.Join(tmpDir, "Projects", "riced-linux")
 	_ = os.MkdirAll(desktopDir, 0755)
 	bootstrapPath := filepath.Join(desktopDir, "bootstrap.sh")
 	_ = os.WriteFile(bootstrapPath, []byte("#!/bin/sh\n"), 0755)
@@ -1077,8 +1077,8 @@ func TestCmdAuditAdditionalBranches(t *testing.T) {
 		t.Errorf("missing macos layer 0 skip message")
 	}
 
-	// Target OS linux with riced-kubuntu-os present
-	desktopDir := filepath.Join(tmpDir, "Projects", "riced-kubuntu-os")
+	// Target OS linux with riced-linux present
+	desktopDir := filepath.Join(tmpDir, "Projects", "riced-linux")
 	_ = os.MkdirAll(desktopDir, 0755)
 	UserHomeDir = func() (string, error) {
 		return tmpDir, nil
@@ -1109,8 +1109,20 @@ func TestCmdAuditAdditionalBranches(t *testing.T) {
 		BashrcPath: bashrc,
 	})
 	_ = codeLinux
-	if !strings.Contains(bufLinux.String(), "Found riced-kubuntu-os repository") {
-		t.Errorf("missing found riced-kubuntu-os message")
+	if !strings.Contains(bufLinux.String(), "Found riced-linux repository") {
+		t.Errorf("missing found riced-linux message")
+	}
+
+	// Verify resolveLayer0RepoPath legacy fallback and missing guarded path
+	legacyHome := t.TempDir()
+	legacyDir := filepath.Join(legacyHome, "Projects", "riced-kubuntu-os")
+	_ = os.MkdirAll(legacyDir, 0755)
+	if gotPath, found := resolveLayer0RepoPath(legacyHome); !found || gotPath != legacyDir {
+		t.Errorf("expected legacy fallback %q (found=true), got %q (found=%v)", legacyDir, gotPath, found)
+	}
+	emptyHome := t.TempDir()
+	if gotPath, found := resolveLayer0RepoPath(emptyHome); found || !strings.HasSuffix(gotPath, filepath.Join("Projects", "riced-linux")) {
+		t.Errorf("expected missing default riced-linux path (found=false), got %q (found=%v)", gotPath, found)
 	}
 	if !strings.Contains(bufLinux.String(), "repokit available:") {
 		t.Errorf("missing repokit available message")
