@@ -1640,3 +1640,30 @@ func TestCmdApplyStage3OfflineDegradeDoesNotCrash(t *testing.T) {
 		t.Errorf("expected fallback install command in output, got:\n%s", buf.String())
 	}
 }
+
+func TestCmdApplyStage4RepokitMissing(t *testing.T) {
+	defer resetGlobals()
+
+	tmpDir := t.TempDir()
+	UserHomeDir = func() (string, error) {
+		return tmpDir, nil
+	}
+	LookPath = func(file string) (string, error) {
+		return "", exec.ErrNotFound
+	}
+
+	var buf bytes.Buffer
+	code := CmdApply(&buf, ApplyOptions{
+		OS:    "linux",
+		Stage: "4",
+	})
+	if code != 0 {
+		t.Errorf("apply stage 4 failed: %d", code)
+	}
+	if !strings.Contains(buf.String(), "cd ~/Projects/repokit && ./install.sh") {
+		t.Errorf("expected repokit install hint, got: %s", buf.String())
+	}
+	if strings.Contains(buf.String(), "gh-standardise") {
+		t.Errorf("unexpected stale gh-standardise reference in output, got: %s", buf.String())
+	}
+}
