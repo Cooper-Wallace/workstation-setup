@@ -1089,6 +1089,19 @@ type AuditOptions struct {
 	ConfigPath string
 }
 
+// resolveLayer0RepoPath prefers ~/Projects/riced-linux and falls back to legacy ~/Projects/riced-kubuntu-os.
+func resolveLayer0RepoPath(home string) (string, bool) {
+	primary := filepath.Join(home, "Projects", "riced-linux")
+	if fi, err := os.Stat(primary); err == nil && fi.IsDir() {
+		return primary, true
+	}
+	legacy := filepath.Join(home, "Projects", "riced-kubuntu-os")
+	if fi, err := os.Stat(legacy); err == nil && fi.IsDir() {
+		return legacy, true
+	}
+	return primary, false
+}
+
 // CmdAudit executes complete 4-layer workstation audit.
 func CmdAudit(out io.Writer, args AuditOptions) int {
 	targetOS := DetectOS(args.OS)
@@ -1115,12 +1128,12 @@ func CmdAudit(out io.Writer, args AuditOptions) int {
 	// Layer 0: Platform OS & Desktop
 	fmt.Fprintln(out, Colorize(out, "--- Layer 0: Platform OS & Desktop ---", ColorBold))
 	home, _ := UserHomeDir()
-	l0Repo := filepath.Join(home, "Projects", "riced-kubuntu-os")
+	l0Repo, l0Found := resolveLayer0RepoPath(home)
 	if targetOS == "linux" {
-		if fi, err := os.Stat(l0Repo); err == nil && fi.IsDir() {
-			fmt.Fprintf(out, "  %s Found riced-kubuntu-os repository: %s\n", Colorize(out, "✓", ColorGreen), l0Repo)
+		if l0Found {
+			fmt.Fprintf(out, "  %s Found riced-linux repository: %s\n", Colorize(out, "✓", ColorGreen), l0Repo)
 		} else {
-			fmt.Fprintf(out, "  %s riced-kubuntu-os not detected at %s (optional for headless/non-KDE)\n", Colorize(out, "ℹ", ColorBlue), l0Repo)
+			fmt.Fprintf(out, "  %s riced-linux not detected at %s (optional for headless/non-KDE)\n", Colorize(out, "ℹ", ColorBlue), l0Repo)
 		}
 	} else {
 		fmt.Fprintf(out, "  %s Layer 0 desktop profile skipped on %s (Linux specific)\n", Colorize(out, "ℹ", ColorBlue), targetOS)
@@ -1303,16 +1316,17 @@ func CmdApply(out io.Writer, args ApplyOptions) int {
 	if stage == "all" || stage == "0" {
 		fmt.Fprintln(out, Colorize(out, "[Stage 0: Platform OS & Desktop]", ColorBold))
 		if targetOS == "linux" && profile == "full" {
-			bootstrapScript := filepath.Join(home, "Projects", "riced-kubuntu-os", "bootstrap.sh")
+			l0Repo, _ := resolveLayer0RepoPath(home)
+			bootstrapScript := filepath.Join(l0Repo, "bootstrap.sh")
 			if fi, err := os.Stat(bootstrapScript); err == nil && !fi.IsDir() {
 				if dryRun {
 					fmt.Fprintf(out, "  %s Would execute desktop bootstrap: %s\n", Colorize(out, "[DRY-RUN]", ColorYellow), bootstrapScript)
 				} else {
-					fmt.Fprintf(out, "  Found Kubuntu desktop bootstrap at: %s\n", bootstrapScript)
+					fmt.Fprintf(out, "  Found Linux desktop bootstrap at: %s\n", bootstrapScript)
 					fmt.Fprintf(out, "  Run manually when desktop reconfiguration is desired: %s\n", bootstrapScript)
 				}
 			} else {
-				fmt.Fprintf(out, "  %s riced-kubuntu-os bootstrap script not found at %s. Skipping.\n", Colorize(out, "ℹ", ColorBlue), bootstrapScript)
+				fmt.Fprintf(out, "  %s riced-linux bootstrap script not found at %s. Skipping.\n", Colorize(out, "ℹ", ColorBlue), bootstrapScript)
 			}
 		} else {
 			fmt.Fprintf(out, "  %s Stage 0 skipped (active on Linux with 'full' profile only).\n", Colorize(out, "ℹ", ColorBlue))

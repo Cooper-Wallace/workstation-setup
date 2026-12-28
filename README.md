@@ -25,7 +25,7 @@ Modern development environments require coordinating operating system packages, 
 
 ```mermaid
 flowchart TD
-    L0["Layer 0: Platform OS & Desktop<br/>(riced-kubuntu-os)"]
+    L0["Layer 0: Platform OS & Desktop<br/>(riced-linux)"]
     L1["Layer 1: Developer Toolchains & Shell Bridge<br/>(workstation-setup)"]
     L2["Layer 2: AI Agent Governance & AgentVault<br/>(agentkit)"]
     L3["Layer 3: Remote DevOps Governance<br/>(repokit)"]
@@ -35,7 +35,7 @@ flowchart TD
     L2 --> L3
 ```
 
-- **Layer 0 (`riced-kubuntu-os`)**: Kubuntu OS packages, KDE Plasma 6 desktop styling, audio/display configurations, and system dotfiles.
+- **Layer 0 (`riced-linux`)**: Multi-distro desktop OS packages (Kubuntu LTS / Bazzite Desktop), KDE Plasma 6 desktop styling, and system dotfiles (companion to `server-setup` for headless Ubuntu servers).
 - **Layer 1 (`workstation-setup`)**: Statically compiled Go orchestrator, cross-platform developer toolchains (`git`, `gh`, `zram`, `uv`, `node`, `starship`, `go`, `docker`, `zoxide`, `fzf`, `eza`, `kubectl`, `k3s`, `helm`, `k9s`), shell environment variable resolution, and local SQLite developer database initialization.
 - **Layer 2 (`agentkit`)**: AI pair programmer harness permissions, Git-backed Obsidian `AgentVault` (`$HOME/Documents/AgentVault`) provisioning and synchronization via `agentkit vault sync`, global agent directives (`AGENTS.md`), MCP servers, and autonomous workflows.
 - **Layer 3 (`repokit`)**: Remote GitHub repository rulesets, squash-and-merge enforcement, and semantic PR CI quality gates.

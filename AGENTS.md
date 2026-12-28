@@ -34,7 +34,7 @@ Welcome to the **workstation-setup** repository. This repository acts as **Layer
 
 This tool operates as the central coordinator in a 4-layer workstation stack:
 
-- **Layer 0 (`riced-kubuntu-os`)**: Kubuntu OS, KDE Plasma 6 desktop configuration, and hardware pipelines.
+- **Layer 0 (`riced-linux`)**: Multi-distro desktop OS packages (Kubuntu LTS / Bazzite Desktop), KDE Plasma 6 desktop configuration, and dotfiles (companion to `server-setup` for headless Ubuntu servers).
 - **Layer 1 (`workstation-setup`)**: Cross-platform developer toolchains (`git`, `gh`, `zram`, `uv`, `node`, `starship`, `go`, `docker`, `zoxide`, `fzf`, `eza`, `kubectl`, `k3s`, `helm`, `k9s`) and Shell Environment Bridge across Linux, macOS, and Windows.
 - **Layer 2 (`agentkit`)**: AI pair programmer harness permissions, Git-backed Obsidian `AgentVault` (`$HOME/Documents/AgentVault`) provisioning and synchronization via `agentkit vault sync`, global agent directives (`AGENTS.md`), MCP servers, and autonomous workflows.
 - **Layer 3 (`repokit`)**: Remote GitHub repository rulesets, squash-and-merge enforcement, and semantic PR CI quality gates.
