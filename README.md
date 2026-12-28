@@ -176,7 +176,7 @@ workstation-setup apply --stage 2
 workstation-setup apply --stage 3
 ```
 
-- **Stage 3 (AI Agent Governance & AgentVault)**: Provisions and synchronizes the Git-backed Obsidian `AgentVault` (`$HOME/Documents/AgentVault`) with standard Obsidian workspace `.gitignore` rules, invokes `agentkit vault sync`, and enforces harness permissions via `agentkit apply`. Includes a guarded offline degrade path if remote cloning fails.
+- **Stage 3 (AI Agent Governance & AgentVault)**: Provisions and synchronizes the Git-backed Obsidian `AgentVault` (`$HOME/Documents/AgentVault`) with standard Obsidian workspace `.gitignore` rules, installs or updates `agentkit` from the latest official GitHub Release (falling back gracefully when offline), invokes `agentkit vault sync`, and enforces harness permissions via `agentkit apply`. Includes a guarded offline degrade path if remote cloning fails.
 
 ### 3. Standalone Subcommands
 

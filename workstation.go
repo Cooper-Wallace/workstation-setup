@@ -1,12 +1,19 @@
 package workstation
 
 import (
+	"archive/tar"
+	"archive/zip"
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -28,6 +35,15 @@ const (
 
 // Default repository slug for Obsidian AgentVault.
 const DefaultAgentVaultSlug = "Cooper-Wallace/AgentVault"
+
+// Official GitHub release API endpoint and fallback install command for agentkit.
+const (
+	AgentkitLatestReleaseAPIURL = "https://api.github.com/repos/Cooper-Wallace/agentkit/releases/latest"
+	AgentkitInstallCommand      = "curl -fsSL https://raw.githubusercontent.com/Cooper-Wallace/agentkit/main/install.sh | bash"
+	maxAgentkitMetadataBytes    = 4 << 20   // 4 MiB
+	maxAgentkitArchiveBytes     = 128 << 20 // 128 MiB
+	maxAgentkitBinaryBytes      = 128 << 20 // 128 MiB
+)
 
 // ObsidianGitignoreEntries defines files ignored inside Obsidian AgentVault.
 var ObsidianGitignoreEntries = []string{
@@ -71,10 +87,14 @@ const (
 
 // Injectable variables for hermetic testing.
 var (
-	LookPath      = exec.LookPath
-	ProcSwapsPath = "/proc/swaps"
-	UserHomeDir   = os.UserHomeDir
-	ForceColor    = false
+	LookPath                 = exec.LookPath
+	ProcSwapsPath            = "/proc/swaps"
+	UserHomeDir              = os.UserHomeDir
+	ForceColor               = false
+	AgentkitLatestReleaseURL = AgentkitLatestReleaseAPIURL
+	HTTPClient               = &http.Client{Timeout: 30 * time.Second}
+	TargetGOOS               = ""
+	TargetGOARCH             = ""
 )
 
 // RunCommandFunc is the signature for command runners.
@@ -466,6 +486,27 @@ func ResolveAgentVaultPath(explicitPath string) string {
 	return DefaultAgentVaultPath()
 }
 
+func effectiveGOOS() string {
+	if TargetGOOS != "" {
+		return strings.ToLower(strings.TrimSpace(TargetGOOS))
+	}
+	return runtime.GOOS
+}
+
+func effectiveGOARCH() string {
+	if TargetGOARCH != "" {
+		return strings.ToLower(strings.TrimSpace(TargetGOARCH))
+	}
+	return runtime.GOARCH
+}
+
+func agentkitBinaryName(goos string) string {
+	if goos == "windows" {
+		return "agentkit.exe"
+	}
+	return "agentkit"
+}
+
 // GetAgentkitBin resolves agentkit binary from PATH or ~/.local/bin.
 func GetAgentkitBin() string {
 	if binInPath, err := LookPath("agentkit"); err == nil && binInPath != "" {
@@ -473,12 +514,327 @@ func GetAgentkitBin() string {
 	}
 	home, err := UserHomeDir()
 	if err == nil {
-		localBin := filepath.Join(home, ".local", "bin", "agentkit")
+		localBin := filepath.Join(home, ".local", "bin", agentkitBinaryName(effectiveGOOS()))
 		if fi, err := os.Stat(localBin); err == nil && !fi.IsDir() {
 			return localBin
 		}
 	}
 	return ""
+}
+
+type githubReleaseAsset struct {
+	Name               string `json:"name"`
+	BrowserDownloadURL string `json:"browser_download_url"`
+}
+
+type githubRelease struct {
+	TagName string               `json:"tag_name"`
+	Assets  []githubReleaseAsset `json:"assets"`
+}
+
+func fetchReleaseBytes(url string, maxBytes int64, accept string) ([]byte, error) {
+	client := HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: 30 * time.Second}
+	}
+	req, err := http.NewRequest(http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "workstation-setup/"+Version)
+	if accept != "" {
+		req.Header.Set("Accept", accept)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("HTTP %d from %s", resp.StatusCode, url)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("response from %s exceeds maximum size (%d bytes)", url, maxBytes)
+	}
+	return data, nil
+}
+
+func selectAgentkitReleaseAssets(rel githubRelease, goos, arch string) (githubReleaseAsset, githubReleaseAsset, error) {
+	ext := ".tar.gz"
+	if goos == "windows" {
+		ext = ".zip"
+	}
+	ver := strings.TrimPrefix(strings.TrimSpace(rel.TagName), "v")
+	exactArchive := ""
+	if ver != "" {
+		exactArchive = fmt.Sprintf("agentkit_%s_%s_%s%s", ver, goos, arch, ext)
+	}
+	suffix := fmt.Sprintf("_%s_%s%s", goos, arch, ext)
+
+	var archive githubReleaseAsset
+	var checksums githubReleaseAsset
+	for _, asset := range rel.Assets {
+		if asset.BrowserDownloadURL == "" {
+			continue
+		}
+		if asset.Name == "checksums.txt" {
+			checksums = asset
+			continue
+		}
+		if exactArchive != "" && asset.Name == exactArchive {
+			archive = asset
+			continue
+		}
+		if archive.Name == "" && strings.HasPrefix(asset.Name, "agentkit_") && strings.HasSuffix(asset.Name, suffix) {
+			archive = asset
+		}
+	}
+
+	if archive.BrowserDownloadURL == "" {
+		return githubReleaseAsset{}, githubReleaseAsset{}, fmt.Errorf("no release archive found for %s/%s (%s)", goos, arch, rel.TagName)
+	}
+	if checksums.BrowserDownloadURL == "" {
+		return githubReleaseAsset{}, githubReleaseAsset{}, fmt.Errorf("checksums.txt missing from release %s", rel.TagName)
+	}
+	return archive, checksums, nil
+}
+
+func parseSHA256Checksum(checksumsData []byte, assetName string) (string, error) {
+	scanner := bufio.NewScanner(bytes.NewReader(checksumsData))
+	for scanner.Scan() {
+		fields := strings.Fields(scanner.Text())
+		if len(fields) < 2 {
+			continue
+		}
+		digest := strings.ToLower(strings.TrimSpace(fields[0]))
+		name := filepath.Base(strings.TrimPrefix(strings.TrimSpace(fields[1]), "*"))
+		if name == assetName {
+			decoded, err := hex.DecodeString(digest)
+			if err != nil || len(decoded) != sha256.Size {
+				return "", fmt.Errorf("invalid SHA-256 digest for %s in checksums.txt", assetName)
+			}
+			return digest, nil
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return "", err
+	}
+	return "", fmt.Errorf("checksum entry for %s not found in checksums.txt", assetName)
+}
+
+func verifySHA256(data []byte, expectedHex string) error {
+	sum := sha256.Sum256(data)
+	actualHex := hex.EncodeToString(sum[:])
+	expectedLower := strings.ToLower(expectedHex)
+	if subtle.ConstantTimeCompare([]byte(actualHex), []byte(expectedLower)) != 1 {
+		return fmt.Errorf("SHA-256 checksum mismatch: expected %s, got %s", expectedLower, actualHex)
+	}
+	return nil
+}
+
+func extractBinaryFromTarGz(archiveBytes []byte, binaryName string) ([]byte, error) {
+	gzr, err := gzip.NewReader(bytes.NewReader(archiveBytes))
+	if err != nil {
+		return nil, fmt.Errorf("failed to open gzip archive: %w", err)
+	}
+	defer gzr.Close()
+
+	tr := tar.NewReader(gzr)
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("failed to read tar archive: %w", err)
+		}
+		if hdr.Typeflag != tar.TypeReg {
+			continue
+		}
+		if filepath.Base(hdr.Name) != binaryName {
+			continue
+		}
+		binBytes, err := io.ReadAll(io.LimitReader(tr, maxAgentkitBinaryBytes+1))
+		if err != nil {
+			return nil, fmt.Errorf("failed to extract %s from tar archive: %w", binaryName, err)
+		}
+		if int64(len(binBytes)) > maxAgentkitBinaryBytes {
+			return nil, fmt.Errorf("extracted binary %s exceeds maximum allowed size", binaryName)
+		}
+		return binBytes, nil
+	}
+	return nil, fmt.Errorf("binary %s not found in tar.gz archive", binaryName)
+}
+
+func extractBinaryFromZip(archiveBytes []byte, binaryName string) ([]byte, error) {
+	zr, err := zip.NewReader(bytes.NewReader(archiveBytes), int64(len(archiveBytes)))
+	if err != nil {
+		return nil, fmt.Errorf("failed to open zip archive: %w", err)
+	}
+	for _, f := range zr.File {
+		if f.FileInfo().IsDir() {
+			continue
+		}
+		if filepath.Base(f.Name) != binaryName {
+			continue
+		}
+		rc, err := f.Open()
+		if err != nil {
+			return nil, fmt.Errorf("failed to open %s in zip archive: %w", binaryName, err)
+		}
+		binBytes, readErr := io.ReadAll(io.LimitReader(rc, maxAgentkitBinaryBytes+1))
+		closeErr := rc.Close()
+		if readErr != nil {
+			return nil, fmt.Errorf("failed to extract %s from zip archive: %w", binaryName, readErr)
+		}
+		if closeErr != nil {
+			return nil, fmt.Errorf("failed to close %s in zip archive: %w", binaryName, closeErr)
+		}
+		if int64(len(binBytes)) > maxAgentkitBinaryBytes {
+			return nil, fmt.Errorf("extracted binary %s exceeds maximum allowed size", binaryName)
+		}
+		return binBytes, nil
+	}
+	return nil, fmt.Errorf("binary %s not found in zip archive", binaryName)
+}
+
+func writeExecutableAtomic(destPath string, data []byte) error {
+	dir := filepath.Dir(destPath)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return fmt.Errorf("failed to create bin directory %s: %w", dir, err)
+	}
+	tmpFile, err := os.CreateTemp(dir, filepath.Base(destPath)+".tmp-*")
+	if err != nil {
+		return fmt.Errorf("failed to create temp file in %s: %w", dir, err)
+	}
+	tmpPath := tmpFile.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("failed to write temp binary %s: %w", tmpPath, err)
+	}
+	if err := tmpFile.Chmod(0755); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("failed to chmod %s: %w", tmpPath, err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		return fmt.Errorf("failed to close temp binary %s: %w", tmpPath, err)
+	}
+	if err := os.Rename(tmpPath, destPath); err != nil {
+		return fmt.Errorf("failed to install binary to %s: %w", destPath, err)
+	}
+	cleanup = false
+	return nil
+}
+
+// InstallLatestAgentkitRelease downloads, verifies (SHA-256), and installs the latest
+// official Cooper-Wallace/agentkit GitHub release binary into ~/.local/bin.
+func InstallLatestAgentkitRelease() (string, string, error) {
+	goos := effectiveGOOS()
+	goarch := effectiveGOARCH()
+	binName := agentkitBinaryName(goos)
+
+	relBytes, err := fetchReleaseBytes(AgentkitLatestReleaseURL, maxAgentkitMetadataBytes, "application/vnd.github+json")
+	if err != nil {
+		return "", "", fmt.Errorf("failed to query latest release: %w", err)
+	}
+
+	var rel githubRelease
+	if err := json.Unmarshal(relBytes, &rel); err != nil {
+		return "", "", fmt.Errorf("failed to parse release metadata: %w", err)
+	}
+
+	archiveAsset, checksumsAsset, err := selectAgentkitReleaseAssets(rel, goos, goarch)
+	if err != nil {
+		return "", "", err
+	}
+
+	checksumsBytes, err := fetchReleaseBytes(checksumsAsset.BrowserDownloadURL, maxAgentkitMetadataBytes, "")
+	if err != nil {
+		return "", "", fmt.Errorf("failed to download checksums.txt: %w", err)
+	}
+	expectedSHA, err := parseSHA256Checksum(checksumsBytes, archiveAsset.Name)
+	if err != nil {
+		return "", "", err
+	}
+
+	archiveBytes, err := fetchReleaseBytes(archiveAsset.BrowserDownloadURL, maxAgentkitArchiveBytes, "")
+	if err != nil {
+		return "", "", fmt.Errorf("failed to download %s: %w", archiveAsset.Name, err)
+	}
+	if err := verifySHA256(archiveBytes, expectedSHA); err != nil {
+		return "", "", err
+	}
+
+	var binBytes []byte
+	if goos == "windows" {
+		binBytes, err = extractBinaryFromZip(archiveBytes, binName)
+	} else {
+		binBytes, err = extractBinaryFromTarGz(archiveBytes, binName)
+	}
+	if err != nil {
+		return "", "", err
+	}
+
+	home, err := UserHomeDir()
+	if err != nil {
+		return "", "", fmt.Errorf("failed to resolve home directory: %w", err)
+	}
+	destPath := filepath.Join(home, ".local", "bin", binName)
+	if err := writeExecutableAtomic(destPath, binBytes); err != nil {
+		return "", "", err
+	}
+	return destPath, rel.TagName, nil
+}
+
+// EnsureAgentkitRelease ensures agentkit is installed from the official GitHub Release
+// and updated non-fatally when already present. Returns the resolved binary path, or ""
+// if unavailable (or simulated in dry-run when missing).
+func EnsureAgentkitRelease(out io.Writer, dryRun bool) string {
+	agentkitBin := GetAgentkitBin()
+	if agentkitBin != "" {
+		updateCmd := agentkitBin + " update"
+		if dryRun {
+			updateCmd += " --dry-run"
+		}
+		fmt.Fprintf(out, "  Checking for agentkit updates via: %s\n", updateCmd)
+		if code := RunCmdInteractive(out, updateCmd, dryRun); code != 0 {
+			fmt.Fprintf(out, "  %s agentkit update failed (exit %d); continuing with installed binary.\n", Colorize(out, "⚠", ColorYellow), code)
+		}
+		return agentkitBin
+	}
+
+	if dryRun {
+		fmt.Fprintf(out, "  %s Would download and install latest official agentkit release from GitHub into ~/.local/bin/%s\n",
+			Colorize(out, "[DRY-RUN]", ColorYellow), agentkitBinaryName(effectiveGOOS()))
+		return ""
+	}
+
+	fmt.Fprintln(out, "  Installing latest official agentkit release from GitHub...")
+	installedPath, tag, err := InstallLatestAgentkitRelease()
+	if err != nil {
+		fmt.Fprintf(out, "  %s Could not install latest official agentkit release: %v\n", Colorize(out, "⚠", ColorYellow), err)
+		fmt.Fprintf(out, "    Install manually from the official release: %s\n", AgentkitInstallCommand)
+		return ""
+	}
+
+	versionLabel := ""
+	if tag != "" {
+		versionLabel = " (" + tag + ")"
+	}
+	fmt.Fprintf(out, "  %s Installed agentkit%s into %s\n", Colorize(out, "✓", ColorGreen), versionLabel, installedPath)
+	return installedPath
 }
 
 // EnsureObsidianGitignore ensures .gitignore inside vault has necessary Obsidian workspace ignores.
@@ -859,7 +1215,7 @@ func CmdAudit(out io.Writer, args AuditOptions) int {
 			fmt.Fprintf(out, "  %s agentkit found in ~/.local/bin: %s\n", Colorize(out, "✓", ColorGreen), agentkitBin)
 		}
 	} else {
-		fmt.Fprintf(out, "  %s agentkit not installed (run agentkit install.sh)\n", Colorize(out, "ℹ", ColorBlue))
+		fmt.Fprintf(out, "  %s agentkit not installed (run 'workstation-setup apply --stage 3' or install latest official GitHub Release: %s)\n", Colorize(out, "ℹ", ColorBlue), AgentkitInstallCommand)
 	}
 
 	// Layer 3: Remote DevOps Governance
@@ -1028,7 +1384,7 @@ func CmdApply(out io.Writer, args ApplyOptions) int {
 		}
 		fmt.Fprintf(out, "  [%s] %s\n", statusLabel, vaultMsg)
 
-		agentkitBin := GetAgentkitBin()
+		agentkitBin := EnsureAgentkitRelease(out, dryRun)
 		if agentkitBin != "" {
 			cmd := agentkitBin + " apply"
 			if dryRun {
@@ -1043,9 +1399,6 @@ func CmdApply(out io.Writer, args ApplyOptions) int {
 			}
 			fmt.Fprintf(out, "  Synchronizing Obsidian AgentVault via: %s\n", syncCmd)
 			RunCmdInteractive(out, syncCmd, dryRun)
-		} else {
-			fmt.Fprintf(out, "  %s agentkit not found in PATH or ~/.local/bin.\n", Colorize(out, "ℹ", ColorBlue))
-			fmt.Fprintln(out, "    To synchronize AI agent permissions: cd ~/Projects/agentkit && ./install.sh && agentkit apply")
 		}
 		fmt.Fprintln(out)
 	}
