@@ -1,14 +1,23 @@
 package workstation
 
 import (
+	"archive/tar"
+	"archive/zip"
 	"bytes"
+	"compress/gzip"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func resetGlobals() {
@@ -18,6 +27,10 @@ func resetGlobals() {
 	RunCommand = defaultRunCommand
 	RunCmdInteractive = defaultRunCmdInteractive
 	ForceColor = false
+	AgentkitLatestReleaseURL = AgentkitLatestReleaseAPIURL
+	HTTPClient = &http.Client{Timeout: 30 * time.Second}
+	TargetGOOS = ""
+	TargetGOARCH = ""
 }
 
 func TestOSDetectionAndOverrides(t *testing.T) {
@@ -1198,5 +1211,432 @@ func TestCmdApplyAdditionalBranches(t *testing.T) {
 	}
 	if !strings.Contains(bufStageAll.String(), "Workstation orchestration completed successfully.") {
 		t.Errorf("expected orchestration completed successfully message")
+	}
+}
+
+func makeTestTarGz(t *testing.T, files map[string][]byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gzw := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gzw)
+	for name, content := range files {
+		hdr := &tar.Header{
+			Name: name,
+			Mode: 0755,
+			Size: int64(len(content)),
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			t.Fatalf("tar WriteHeader(%s): %v", name, err)
+		}
+		if _, err := tw.Write(content); err != nil {
+			t.Fatalf("tar Write(%s): %v", name, err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("tar Close: %v", err)
+	}
+	if err := gzw.Close(); err != nil {
+		t.Fatalf("gzip Close: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func makeTestZip(t *testing.T, files map[string][]byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for name, content := range files {
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatalf("zip Create(%s): %v", name, err)
+		}
+		if _, err := w.Write(content); err != nil {
+			t.Fatalf("zip Write(%s): %v", name, err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("zip Close: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func sha256Hex(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+func newMockAgentkitReleaseServer(t *testing.T, tag string, assets map[string][]byte) *httptest.Server {
+	t.Helper()
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/releases/latest" {
+			var relAssets []githubReleaseAsset
+			for name := range assets {
+				relAssets = append(relAssets, githubReleaseAsset{
+					Name:               name,
+					BrowserDownloadURL: srv.URL + "/download/" + name,
+				})
+			}
+			rel := githubRelease{
+				TagName: tag,
+				Assets:  relAssets,
+			}
+			w.Header().Set("Content-Type", "application/json")
+			if err := json.NewEncoder(w).Encode(rel); err != nil {
+				t.Fatalf("encode release JSON: %v", err)
+			}
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/download/") {
+			name := strings.TrimPrefix(r.URL.Path, "/download/")
+			data, ok := assets[name]
+			if !ok {
+				http.NotFound(w, r)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(data)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	return srv
+}
+
+func TestEnsureAgentkitReleaseInstallTarGzSuccess(t *testing.T) {
+	defer resetGlobals()
+
+	tmpDir := t.TempDir()
+	expectedBin := []byte("#!/bin/sh\necho agentkit-v1.4.2\n")
+	archiveName := "agentkit_1.4.2_linux_amd64.tar.gz"
+	archiveBytes := makeTestTarGz(t, map[string][]byte{
+		"README.md": []byte("agentkit"),
+		"agentkit":  expectedBin,
+	})
+	checksums := fmt.Sprintf("%s  %s\n", sha256Hex(archiveBytes), archiveName)
+
+	srv := newMockAgentkitReleaseServer(t, "v1.4.2", map[string][]byte{
+		archiveName:     archiveBytes,
+		"checksums.txt": []byte(checksums),
+	})
+	defer srv.Close()
+
+	TargetGOOS = "linux"
+	TargetGOARCH = "amd64"
+	AgentkitLatestReleaseURL = srv.URL + "/releases/latest"
+	HTTPClient = srv.Client()
+	UserHomeDir = func() (string, error) { return tmpDir, nil }
+	LookPath = func(string) (string, error) { return "", exec.ErrNotFound }
+
+	var buf bytes.Buffer
+	gotPath := EnsureAgentkitRelease(&buf, false)
+	wantPath := filepath.Join(tmpDir, ".local", "bin", "agentkit")
+	if gotPath != wantPath {
+		t.Fatalf("EnsureAgentkitRelease() = %q, want %q\nOutput:\n%s", gotPath, wantPath, buf.String())
+	}
+
+	gotBytes, err := os.ReadFile(wantPath)
+	if err != nil {
+		t.Fatalf("failed to read installed binary: %v", err)
+	}
+	if !bytes.Equal(gotBytes, expectedBin) {
+		t.Errorf("installed binary mismatch: got %q, want %q", gotBytes, expectedBin)
+	}
+	fi, err := os.Stat(wantPath)
+	if err != nil {
+		t.Fatalf("stat installed binary: %v", err)
+	}
+	if fi.Mode().Perm()&0111 == 0 {
+		t.Errorf("installed binary is not executable: mode=%v", fi.Mode().Perm())
+	}
+	if !strings.Contains(buf.String(), "Installed agentkit (v1.4.2)") {
+		t.Errorf("expected install confirmation in output, got:\n%s", buf.String())
+	}
+}
+
+func TestEnsureAgentkitReleaseInstallZipWindowsSuccess(t *testing.T) {
+	defer resetGlobals()
+
+	tmpDir := t.TempDir()
+	expectedBin := []byte("MZ-mock-windows-agentkit")
+	archiveName := "agentkit_1.4.2_windows_amd64.zip"
+	archiveBytes := makeTestZip(t, map[string][]byte{
+		"agentkit.exe": expectedBin,
+	})
+	checksums := fmt.Sprintf("%s  %s\n", sha256Hex(archiveBytes), archiveName)
+
+	srv := newMockAgentkitReleaseServer(t, "v1.4.2", map[string][]byte{
+		archiveName:     archiveBytes,
+		"checksums.txt": []byte(checksums),
+	})
+	defer srv.Close()
+
+	TargetGOOS = "windows"
+	TargetGOARCH = "amd64"
+	AgentkitLatestReleaseURL = srv.URL + "/releases/latest"
+	HTTPClient = srv.Client()
+	UserHomeDir = func() (string, error) { return tmpDir, nil }
+	LookPath = func(string) (string, error) { return "", exec.ErrNotFound }
+
+	var buf bytes.Buffer
+	gotPath := EnsureAgentkitRelease(&buf, false)
+	wantPath := filepath.Join(tmpDir, ".local", "bin", "agentkit.exe")
+	if gotPath != wantPath {
+		t.Fatalf("EnsureAgentkitRelease() = %q, want %q\nOutput:\n%s", gotPath, wantPath, buf.String())
+	}
+
+	gotBytes, err := os.ReadFile(wantPath)
+	if err != nil {
+		t.Fatalf("failed to read installed windows binary: %v", err)
+	}
+	if !bytes.Equal(gotBytes, expectedBin) {
+		t.Errorf("installed windows binary mismatch: got %q, want %q", gotBytes, expectedBin)
+	}
+}
+
+func TestEnsureAgentkitReleaseDryRunMissing(t *testing.T) {
+	defer resetGlobals()
+
+	tmpDir := t.TempDir()
+	TargetGOOS = "linux"
+	UserHomeDir = func() (string, error) { return tmpDir, nil }
+	LookPath = func(string) (string, error) { return "", exec.ErrNotFound }
+
+	var buf bytes.Buffer
+	gotPath := EnsureAgentkitRelease(&buf, true)
+	if gotPath != "" {
+		t.Errorf("dry-run missing should return empty path, got %q", gotPath)
+	}
+	wantMsg := "Would download and install latest official agentkit release from GitHub into ~/.local/bin/agentkit"
+	if !strings.Contains(buf.String(), wantMsg) {
+		t.Errorf("expected dry-run message %q, got:\n%s", wantMsg, buf.String())
+	}
+	if _, err := os.Stat(filepath.Join(tmpDir, ".local", "bin", "agentkit")); !os.IsNotExist(err) {
+		t.Errorf("dry-run must not write binary to disk")
+	}
+}
+
+func TestEnsureAgentkitReleaseChecksumMismatchFailClosed(t *testing.T) {
+	defer resetGlobals()
+
+	tmpDir := t.TempDir()
+	archiveName := "agentkit_1.4.2_linux_amd64.tar.gz"
+	archiveBytes := makeTestTarGz(t, map[string][]byte{
+		"agentkit": []byte("#!/bin/sh\necho tampered\n"),
+	})
+	badChecksums := fmt.Sprintf("%s  %s\n", strings.Repeat("0", 64), archiveName)
+
+	srv := newMockAgentkitReleaseServer(t, "v1.4.2", map[string][]byte{
+		archiveName:     archiveBytes,
+		"checksums.txt": []byte(badChecksums),
+	})
+	defer srv.Close()
+
+	TargetGOOS = "linux"
+	TargetGOARCH = "amd64"
+	AgentkitLatestReleaseURL = srv.URL + "/releases/latest"
+	HTTPClient = srv.Client()
+	UserHomeDir = func() (string, error) { return tmpDir, nil }
+	LookPath = func(string) (string, error) { return "", exec.ErrNotFound }
+
+	var buf bytes.Buffer
+	gotPath := EnsureAgentkitRelease(&buf, false)
+	if gotPath != "" {
+		t.Errorf("checksum mismatch must fail closed and return empty path, got %q", gotPath)
+	}
+	dest := filepath.Join(tmpDir, ".local", "bin", "agentkit")
+	if _, err := os.Stat(dest); !os.IsNotExist(err) {
+		t.Errorf("checksum mismatch must not install binary to %s", dest)
+	}
+	out := buf.String()
+	if !strings.Contains(out, "SHA-256 checksum mismatch") {
+		t.Errorf("expected SHA-256 checksum mismatch warning, got:\n%s", out)
+	}
+	if !strings.Contains(out, AgentkitInstallCommand) {
+		t.Errorf("expected fallback install command %q, got:\n%s", AgentkitInstallCommand, out)
+	}
+}
+
+func TestEnsureAgentkitReleaseHTTP500OfflineSafeDegrade(t *testing.T) {
+	defer resetGlobals()
+
+	tmpDir := t.TempDir()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	TargetGOOS = "linux"
+	TargetGOARCH = "amd64"
+	AgentkitLatestReleaseURL = srv.URL + "/releases/latest"
+	HTTPClient = srv.Client()
+	UserHomeDir = func() (string, error) { return tmpDir, nil }
+	LookPath = func(string) (string, error) { return "", exec.ErrNotFound }
+
+	var buf bytes.Buffer
+	gotPath := EnsureAgentkitRelease(&buf, false)
+	if gotPath != "" {
+		t.Errorf("HTTP 500 should return empty path, got %q", gotPath)
+	}
+	out := buf.String()
+	if !strings.Contains(out, "HTTP 500") {
+		t.Errorf("expected HTTP 500 warning in output, got:\n%s", out)
+	}
+	if !strings.Contains(out, AgentkitInstallCommand) {
+		t.Errorf("expected official fallback install command in output, got:\n%s", out)
+	}
+}
+
+func TestCmdApplyStage3InstalledRunsUpdateApplyVaultSync(t *testing.T) {
+	defer resetGlobals()
+
+	tmpDir := t.TempDir()
+	UserHomeDir = func() (string, error) { return tmpDir, nil }
+	LookPath = func(file string) (string, error) {
+		if file == "agentkit" {
+			return "/mock/bin/agentkit", nil
+		}
+		return "", exec.ErrNotFound
+	}
+	RunCommand = func(name string, args ...string) (string, string, int, error) {
+		if name == "git" && strings.Contains(strings.Join(args, " "), "init") {
+			_ = os.MkdirAll(filepath.Join(tmpDir, "Documents", "AgentVault", ".git"), 0755)
+		}
+		return "", "", 0, nil
+	}
+
+	var executed []string
+	RunCmdInteractive = func(out io.Writer, cmdStr string, dryRun bool) int {
+		executed = append(executed, cmdStr)
+		// Simulate non-fatal failure on agentkit update (e.g., offline or local dev build)
+		if strings.HasSuffix(cmdStr, " update") {
+			return 1
+		}
+		return 0
+	}
+
+	var buf bytes.Buffer
+	code := CmdApply(&buf, ApplyOptions{
+		OS:      "linux",
+		Profile: "minimal",
+		Stage:   "3",
+		DryRun:  false,
+	})
+	if code != 0 {
+		t.Fatalf("Stage 3 should succeed even when agentkit update exits non-zero, got %d\nOutput:\n%s", code, buf.String())
+	}
+
+	wantCmds := []string{
+		"/mock/bin/agentkit update",
+		"/mock/bin/agentkit apply",
+		"/mock/bin/agentkit vault sync",
+	}
+	if len(executed) != len(wantCmds) {
+		t.Fatalf("executed commands = %v, want %v", executed, wantCmds)
+	}
+	for i, want := range wantCmds {
+		if executed[i] != want {
+			t.Errorf("executed[%d] = %q, want %q", i, executed[i], want)
+		}
+	}
+	if !strings.Contains(buf.String(), "continuing with installed binary") {
+		t.Errorf("expected non-fatal update warning in output, got:\n%s", buf.String())
+	}
+}
+
+func TestCmdApplyStage3MissingInstallsAndRunsApplyVaultSync(t *testing.T) {
+	defer resetGlobals()
+
+	tmpDir := t.TempDir()
+	archiveName := "agentkit_2.0.0_linux_amd64.tar.gz"
+	archiveBytes := makeTestTarGz(t, map[string][]byte{
+		"agentkit": []byte("#!/bin/sh\necho ok\n"),
+	})
+	checksums := fmt.Sprintf("%s  %s\n", sha256Hex(archiveBytes), archiveName)
+	srv := newMockAgentkitReleaseServer(t, "v2.0.0", map[string][]byte{
+		archiveName:     archiveBytes,
+		"checksums.txt": []byte(checksums),
+	})
+	defer srv.Close()
+
+	TargetGOOS = "linux"
+	TargetGOARCH = "amd64"
+	AgentkitLatestReleaseURL = srv.URL + "/releases/latest"
+	HTTPClient = srv.Client()
+	UserHomeDir = func() (string, error) { return tmpDir, nil }
+	LookPath = func(string) (string, error) { return "", exec.ErrNotFound }
+	RunCommand = func(name string, args ...string) (string, string, int, error) {
+		if name == "git" && strings.Contains(strings.Join(args, " "), "init") {
+			_ = os.MkdirAll(filepath.Join(tmpDir, "Documents", "AgentVault", ".git"), 0755)
+		}
+		return "", "", 0, nil
+	}
+
+	var executed []string
+	RunCmdInteractive = func(out io.Writer, cmdStr string, dryRun bool) int {
+		executed = append(executed, cmdStr)
+		return 0
+	}
+
+	var buf bytes.Buffer
+	code := CmdApply(&buf, ApplyOptions{
+		OS:      "linux",
+		Profile: "minimal",
+		Stage:   "3",
+		DryRun:  false,
+	})
+	if code != 0 {
+		t.Fatalf("Stage 3 failed with code %d\nOutput:\n%s", code, buf.String())
+	}
+
+	wantBin := filepath.Join(tmpDir, ".local", "bin", "agentkit")
+	wantCmds := []string{
+		wantBin + " apply",
+		wantBin + " vault sync",
+	}
+	if len(executed) != len(wantCmds) {
+		t.Fatalf("executed commands = %v, want %v", executed, wantCmds)
+	}
+	for i, want := range wantCmds {
+		if executed[i] != want {
+			t.Errorf("executed[%d] = %q, want %q", i, executed[i], want)
+		}
+	}
+}
+
+func TestCmdApplyStage3OfflineDegradeDoesNotCrash(t *testing.T) {
+	defer resetGlobals()
+
+	tmpDir := t.TempDir()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+
+	TargetGOOS = "linux"
+	TargetGOARCH = "amd64"
+	AgentkitLatestReleaseURL = srv.URL + "/releases/latest"
+	HTTPClient = srv.Client()
+	UserHomeDir = func() (string, error) { return tmpDir, nil }
+	LookPath = func(string) (string, error) { return "", exec.ErrNotFound }
+	RunCommand = func(name string, args ...string) (string, string, int, error) {
+		if name == "git" && strings.Contains(strings.Join(args, " "), "init") {
+			_ = os.MkdirAll(filepath.Join(tmpDir, "Documents", "AgentVault", ".git"), 0755)
+		}
+		return "", "", 0, nil
+	}
+
+	var buf bytes.Buffer
+	code := CmdApply(&buf, ApplyOptions{
+		OS:      "linux",
+		Profile: "minimal",
+		Stage:   "3",
+		DryRun:  false,
+	})
+	if code != 0 {
+		t.Fatalf("Stage 3 offline degrade should return 0, got %d\nOutput:\n%s", code, buf.String())
+	}
+	if !strings.Contains(buf.String(), AgentkitInstallCommand) {
+		t.Errorf("expected fallback install command in output, got:\n%s", buf.String())
 	}
 }
